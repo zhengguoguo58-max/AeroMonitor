@@ -1,0 +1,93 @@
+<Window x:Class="AeroMonitor.UI.PillWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AeroMonitor Pill"
+        Width="420" Height="44"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="False"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
+        MouseEnter="Window_MouseEnter"
+        MouseLeave="Window_MouseLeave">
+
+    <Grid Background="Transparent">
+        <Border x:Name="TopPill" HorizontalAlignment="Center" VerticalAlignment="Center"
+                MinHeight="32" CornerRadius="16" Padding="0" ClipToBounds="True"
+                Background="{StaticResource LiquidGlassPillFill}"
+                BorderBrush="{StaticResource WindowTopLitBorder}"
+                BorderThickness="1" Cursor="SizeAll"
+                PreviewMouseLeftButtonDown="TopPill_MouseDown"
+                PreviewMouseMove="TopPill_MouseMove"
+                PreviewMouseLeftButtonUp="TopPill_MouseUp">
+            <Grid>
+                <Border x:Name="PillSheen" CornerRadius="15" Background="{StaticResource LiquidSpecularSheen}"
+                        IsHitTestVisible="False" Opacity="0.36"/>
+
+                <!-- Horizontal Layout (Top / Bottom) -->
+                <StackPanel x:Name="PillHorizontal" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,5">
+                    <Ellipse x:Name="PillHealthDot" Width="6.5" Height="6.5"
+                             Fill="{StaticResource SignalGreenBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock Text="CPU" FontSize="11" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                    <TextBlock x:Name="PillCpuText" Text="0%" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+
+                    <TextBlock Text="内存" FontSize="11" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                    <TextBlock x:Name="PillMemText" Text="0%" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+
+                    <StackPanel x:Name="PillGpuGroup" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,12,0">
+                        <TextBlock Text="GPU" FontSize="11" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                        <TextBlock x:Name="PillGpuText" Text="0%" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    </StackPanel>
+
+                    <TextBlock x:Name="PillNetText" Text="↓ 0.0 MB/s" FontSize="11.5" FontWeight="Medium"
+                               Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+
+                    <TextBlock x:Name="PillLockIcon" Text="&#xE72E;" FontFamily="Segoe MDL2 Assets" FontSize="9.5"
+                               Foreground="{StaticResource SignalOrangeBrush}" VerticalAlignment="Center"
+                               Margin="0,0,6,0" Visibility="Collapsed" ToolTip="位置已锁定"/>
+
+                    <TextBlock x:Name="PillChevron" Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="9"
+                               Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"/>
+                </StackPanel>
+
+                <!-- Vertical Layout (Left / Right Auto-Rotate) -->
+                <StackPanel x:Name="PillVertical" Orientation="Vertical" HorizontalAlignment="Center" Visibility="Collapsed" Margin="8,12">
+                    <Ellipse x:Name="VPillHealthDot" Width="7" Height="7"
+                             Fill="{StaticResource SignalGreenBrush}" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+
+                    <TextBlock Text="CPU" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="VPillCpuText" Text="0%" FontSize="11.5" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}" HorizontalAlignment="Center" Margin="0,0,0,9"/>
+
+                    <TextBlock Text="内存" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="VPillMemText" Text="0%" FontSize="11.5" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}" HorizontalAlignment="Center" Margin="0,0,0,9"/>
+
+                    <StackPanel x:Name="VPillGpuGroup" Visibility="Collapsed" Margin="0,0,0,9">
+                        <TextBlock Text="GPU" FontSize="9.5" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center"/>
+                        <TextBlock x:Name="VPillGpuText" Text="0%" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimaryBrush}" HorizontalAlignment="Center"/>
+                    </StackPanel>
+
+                    <TextBlock x:Name="VPillNetText" Text="0.0M" FontSize="10.5" FontWeight="Medium"
+                               Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,0,0,8"/>
+
+                    <TextBlock x:Name="VPillLockIcon" Text="&#xE72E;" FontFamily="Segoe MDL2 Assets" FontSize="9.5"
+                               Foreground="{StaticResource SignalOrangeBrush}" HorizontalAlignment="Center"
+                               Margin="0,0,0,6" Visibility="Collapsed" ToolTip="位置已锁定"/>
+
+                    <TextBlock x:Name="VPillChevron" Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="9"
+                               Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
