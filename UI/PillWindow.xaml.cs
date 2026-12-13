@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 
 namespace AeroMonitor.UI;
@@ -24,6 +25,11 @@ public partial class PillWindow : Window
     Point dragStartScreen;
     double dragStartLeft;
     double dragStartTop;
+    string? lastCpuText, lastMemText, lastGpuText, lastNetText;
+    bool? lastHasGpu, lastHasWarning;
+    (double cpu, double mem, bool hasGpu, double gpuUtil, double downMb, bool hasWarning)? lastTelemetry;
+
+    public IntPtr NativeHandle => new WindowInteropHelper(this).Handle;
 
     public MainWindow.DockEdge DockEdge { get; private set; } = MainWindow.DockEdge.Top;
     public double AnchorRatio { get; private set; } = 0.5;
@@ -31,8 +37,6 @@ public partial class PillWindow : Window
     public bool IsDragging { get; private set; }
     public bool IsVertical => DockEdge is MainWindow.DockEdge.Left or MainWindow.DockEdge.Right;
 
-    public event Action? PillHoverEnter;
-    public event Action? PillHoverLeave;
     public event Action? PillClicked;
     public event Action? PillDragStarted;
     public event Action<MainWindow.DockEdge, double>? PillDockChanged;
@@ -41,7 +45,24 @@ public partial class PillWindow : Window
     {
         InitializeComponent();
         DesktopWindowHelper.AttachDesktopLayer(this, noActivate: true);
+        SourceInitialized += (_, _) =>
+        {
+            // Render the tiny always-on pill in software so it never creates D3D9 GPU contention
+            // or context-switch stutters against fullscreen/borderless DirectX/Vulkan games.
+            if (PresentationSource.FromVisual(this) is HwndSource hs && hs.CompositionTarget != null)
+                hs.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+        };
+        TopPill.LostMouseCapture += TopPill_LostMouseCapture;
         Loaded += (_, _) => ApplyOrientationAndSnap();
+    }
+
+    void TopPill_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!mouseDown && !IsDragging) return;
+        bool wasDragging = IsDragging;
+        mouseDown = false;
+        IsDragging = false;
+        if (wasDragging) ApplyOrientationAndSnap();
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -92,24 +113,49 @@ public partial class PillWindow : Window
 
     public void UpdateTelemetry(double cpu, double mem, bool hasGpu, double gpuUtil, double downMb, bool hasWarning)
     {
+        lastTelemetry = (cpu, mem, hasGpu, gpuUtil, downMb, hasWarning);
+        bool v = IsVertical;
         string cpuText = $"{cpu:F0}%";
         string memText = $"{mem:F0}%";
-        PillCpuText.Text = VPillCpuText.Text = cpuText;
-        PillMemText.Text = VPillMemText.Text = memText;
-        if (hasGpu)
-        {
-            PillGpuGroup.Visibility = VPillGpuGroup.Visibility = Visibility.Visible;
-            PillGpuText.Text = VPillGpuText.Text = $"{gpuUtil:F0}%";
-        }
-        else
-        {
-            PillGpuGroup.Visibility = VPillGpuGroup.Visibility = Visibility.Collapsed;
-        }
-        PillNetText.Text = $"↓ {downMb:F1} MB/s";
-        VPillNetText.Text = $"{downMb:F1}M";
+        string gpuText = hasGpu ? $"{gpuUtil:F0}%" : string.Empty;
+        string netText = v ? $"{downMb:F1}M" : $"↓ {downMb:F1} MB/s";
 
-        var brush = (Brush)FindResource(hasWarning ? "SignalRedBrush" : "SignalGreenBrush");
-        PillHealthDot.Fill = VPillHealthDot.Fill = brush;
+        if (cpuText != lastCpuText)
+        {
+            lastCpuText = cpuText;
+            if (v) VPillCpuText.Text = cpuText;
+            else PillCpuText.Text = cpuText;
+        }
+        if (memText != lastMemText)
+        {
+            lastMemText = memText;
+            if (v) VPillMemText.Text = memText;
+            else PillMemText.Text = memText;
+        }
+        if (hasGpu != lastHasGpu)
+        {
+            lastHasGpu = hasGpu;
+            var vis = hasGpu ? Visibility.Visible : Visibility.Collapsed;
+            PillGpuGroup.Visibility = VPillGpuGroup.Visibility = vis;
+        }
+        if (hasGpu && gpuText != lastGpuText)
+        {
+            lastGpuText = gpuText;
+            if (v) VPillGpuText.Text = gpuText;
+            else PillGpuText.Text = gpuText;
+        }
+        if (netText != lastNetText)
+        {
+            lastNetText = netText;
+            if (v) VPillNetText.Text = netText;
+            else PillNetText.Text = netText;
+        }
+        if (hasWarning != lastHasWarning)
+        {
+            lastHasWarning = hasWarning;
+            var brush = (Brush)FindResource(hasWarning ? "SignalRedBrush" : "SignalGreenBrush");
+            PillHealthDot.Fill = VPillHealthDot.Fill = brush;
+        }
     }
 
     public bool IsCursorInside(double margin = 10)
@@ -126,6 +172,10 @@ public partial class PillWindow : Window
         PillVertical.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
         TopPill.CornerRadius = new CornerRadius(v ? 20 : 16);
         PillSheen.CornerRadius = new CornerRadius(v ? 19 : 15);
+        lastCpuText = lastMemText = lastGpuText = lastNetText = null;
+        lastHasGpu = lastHasWarning = null;
+        if (lastTelemetry is { } t)
+            UpdateTelemetry(t.cpu, t.mem, t.hasGpu, t.gpuUtil, t.downMb, t.hasWarning);
     }
 
     public void ApplyOrientationAndSnap()
@@ -165,16 +215,6 @@ public partial class PillWindow : Window
         if (min == dRight) return MainWindow.DockEdge.Right;
         if (min == dBottom) return MainWindow.DockEdge.Bottom;
         return MainWindow.DockEdge.Top;
-    }
-
-    void Window_MouseEnter(object sender, MouseEventArgs e)
-    {
-        if (!IsDragging) PillHoverEnter?.Invoke();
-    }
-
-    void Window_MouseLeave(object sender, MouseEventArgs e)
-    {
-        if (!IsDragging) PillHoverLeave?.Invoke();
     }
 
     void TopPill_MouseDown(object sender, MouseButtonEventArgs e)
@@ -227,12 +267,13 @@ public partial class PillWindow : Window
     void TopPill_MouseUp(object sender, MouseButtonEventArgs e)
     {
         if (!mouseDown) return;
+        bool wasDragging = IsDragging;
         mouseDown = false;
+        IsDragging = false;
         if (TopPill.IsMouseCaptured) TopPill.ReleaseMouseCapture();
 
-        if (IsDragging)
+        if (wasDragging)
         {
-            IsDragging = false;
             var area = SystemParameters.WorkArea;
             var center = new Point(Left + Width / 2.0, Top + Height / 2.0);
             DockEdge = DetectNearestEdge(center);

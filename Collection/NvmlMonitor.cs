@@ -46,6 +46,14 @@ public sealed class NvmlMonitor : IDisposable
     bool initialized;
     IntPtr device;
     string gpuName = "NVIDIA GPU";
+    GpuSample lastSample = GpuSample.Unavailable;
+    DateTime lastSampleUtc;
+    DateTime lastPowerClockUtc;
+    ulong cachedMemUsed;
+    ulong cachedMemTotal;
+    double cachedTemp;
+    double cachedPower;
+    uint cachedClock;
 
     public NvmlMonitor()
     {
@@ -76,18 +84,52 @@ public sealed class NvmlMonitor : IDisposable
         }
     }
 
-    public GpuSample Capture()
+    public GpuSample Capture(bool detailed = true, bool gameSafe = false)
     {
         if (!initialized || device == IntPtr.Zero) return GpuSample.Unavailable;
         try
         {
+            var now = DateTime.UtcNow;
+
+            // In game-safe mode (e.g. game on another monitor), throttle NVML to every 4s
+            // and ONLY read lightweight utilization — never query PMU power/clock/temp.
+            if (gameSafe)
+            {
+                if (lastSampleUtc != default && (now - lastSampleUtc).TotalSeconds < 4.0)
+                    return lastSample;
+                double gUtil = nvmlDeviceGetUtilizationRates(device, out var gu) == 0 ? Math.Clamp(gu.Gpu, 0, 100) : lastSample.Utilization;
+                lastSampleUtc = now;
+                lastSample = new GpuSample(true, gpuName, gUtil, cachedMemUsed, cachedMemTotal, cachedTemp, cachedPower, cachedClock);
+                return lastSample;
+            }
+
             double util = nvmlDeviceGetUtilizationRates(device, out var u) == 0 ? Math.Clamp(u.Gpu, 0, 100) : 0;
-            ulong memUsed = 0, memTotal = 0;
-            if (nvmlDeviceGetMemoryInfo(device, out var mem) == 0) { memUsed = mem.Used; memTotal = mem.Total; }
-            double temp = nvmlDeviceGetTemperature(device, NvmlTemperatureGpu, out uint t) == 0 ? t : 0;
-            double power = nvmlDeviceGetPowerUsage(device, out uint mw) == 0 ? mw / 1000.0 : 0;
-            uint clock = nvmlDeviceGetClockInfo(device, NvmlClockGraphics, out uint mhz) == 0 ? mhz : 0;
-            return new GpuSample(true, gpuName, util, memUsed, memTotal, temp, power, clock);
+
+            if (detailed)
+            {
+                if (nvmlDeviceGetMemoryInfo(device, out var mem) == 0)
+                {
+                    cachedMemUsed = mem.Used;
+                    cachedMemTotal = mem.Total;
+                }
+                if (nvmlDeviceGetTemperature(device, NvmlTemperatureGpu, out uint t) == 0)
+                    cachedTemp = t;
+
+                // nvmlDeviceGetPowerUsage queries the GPU PMU and is a known source of 1Hz frametime spikes.
+                // Throttle power + clock reads to at most once every 3 seconds even when expanded.
+                if (lastPowerClockUtc == default || (now - lastPowerClockUtc).TotalSeconds >= 3.0)
+                {
+                    if (nvmlDeviceGetPowerUsage(device, out uint mw) == 0)
+                        cachedPower = mw / 1000.0;
+                    if (nvmlDeviceGetClockInfo(device, NvmlClockGraphics, out uint mhz) == 0)
+                        cachedClock = mhz;
+                    lastPowerClockUtc = now;
+                }
+            }
+
+            lastSampleUtc = now;
+            lastSample = new GpuSample(true, gpuName, util, cachedMemUsed, cachedMemTotal, cachedTemp, cachedPower, cachedClock);
+            return lastSample;
         }
         catch (Exception)
         {

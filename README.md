@@ -15,21 +15,22 @@
   - 首次启动应用内引导，关闭 AI 时全程零推理请求。
   - 优先复用本机 Ollama（`11434`），无本机环境时支持通过内置隔离 Ollama（`11435`，`Vulkan` 通用 GPU + CPU）一键导入 GGUF 或 HTTPS 断点续传下载并自动注册，注册完成后自动清理中转文件避免双倍占空间。
   - 流式逐字输出、后台静默预热、5 分钟热驻留（关闭/退出自动释放显存）、顶部实时显示「本地模型资源感知条」。
+- **游戏零卡顿 · 自动免打扰引擎（v1.1.0）**
+  - 纯只读 Win32 Shell / 窗口几何检测全屏与无边框游戏，**绝不调用 `OpenProcess`**，对网游内核反作弊（ACE / Vanguard / EAC / BattlEye 等）零冲突。
+  - 单屏全屏游戏遮挡时自动进入「游戏免打扰」：暂停 NVML / PDH / 网卡 / 进程 / 写盘与 UI 重绘，自动释放空闲 AI 模型显存，并启用 Windows 11 效能模式（EcoQoS）；多屏游戏在副屏可见时自动切换低开销模式。
+  - 常驻胶囊采用软件渲染（`SoftwareOnly`）+ 脏检查防无效重绘，彻底消除 D3D9 GPU 上下文切换与 1Hz NVML 功耗轮询掉帧；支持托盘一键开关「游戏自动免打扰」。
 - **跨机全环境适配**
-  - `PerMonitorV2` 高 DPI 适配 + 分辨率/多屏变化自动重新贴边；
+  - `PerMonitorV2` 高 DPI 适配 + 分辨率/多屏变化、睡眠唤醒、锁屏/解锁自动校准；
   - 免管理员权限开机自启动（`HKCU\...\Run`）、可选「截屏 / 录屏时隐藏」（`WDA_EXCLUDEFROMCAPTURE`）、只读安装目录自动回退 `%LocalAppData%\AeroMonitor\data`。
 
 ## 构建与打包
 
 ```powershell
 # 开发构建
-dotnet build AeroMonitor.csproj
+dotnet build AeroMonitor.csproj -c Release
 
-# 打包为高压缩单文件自包含 + Slim Vulkan 通用 GPU 运行时（约 189 MB，全新裸机免装 .NET 8 与 Ollama）
-powershell -ExecutionPolicy Bypass -File .\package.ps1
-
-# 仅打包纯监控单文件版（约 63 MB，不含 Ollama）
-powershell -ExecutionPolicy Bypass -File .\package.ps1 -RuntimeProfile None
+# 发布高压缩单文件自包含可执行程序（win-x64）
+dotnet publish AeroMonitor.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false
 ```
 
 ## 开源许可

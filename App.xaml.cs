@@ -23,6 +23,15 @@ public partial class App : Application
             Storage.Diagnostics.Log("ui-unhandled", args.Exception);
             args.Handled = true;
         };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Storage.Diagnostics.Log("task-unobserved", args.Exception);
+            args.SetObserved();
+        };
+        SessionEnding += (_, _) =>
+        {
+            try { MainWindow?.Close(); } catch { }
+        };
         instanceLock = new Mutex(true, LockName, out bool first);
         if (!first)
         {
@@ -36,6 +45,7 @@ public partial class App : Application
         activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, EventName);
         activationWait = ThreadPool.RegisterWaitForSingleObject(activationEvent, (_, _) => Dispatcher.BeginInvoke(new Action(ActivateWindow)), null, Timeout.Infinite, false);
         MainWindow = new MainWindow();
+        Collection.ProcessPerformanceHelper.ApplyBackgroundEfficiency(gameMode: false);
         MainWindow.Show();
     }
     static bool FindExisting()

@@ -13,6 +13,7 @@ public sealed class HistoryStore
     const int MaxEventRetainCount = 200;
     const int MaxEventLinesBeforeCompact = 400;
 
+    readonly object sync = new();
     readonly string directory = AppPaths.DataDirectory;
     readonly HashSet<string> active = new();
     public List<MetricPoint> Points { get; } = new();
@@ -22,6 +23,16 @@ public sealed class HistoryStore
     int eventFileLines;
 
     public Thresholds Thresholds { get; set; } = new();
+
+    public List<MetricPoint> GetPointsSnapshot()
+    {
+        lock (sync) return new List<MetricPoint>(Points);
+    }
+
+    public List<HealthEvent> GetEventsSnapshot()
+    {
+        lock (sync) return new List<HealthEvent>(Events);
+    }
 
     public HistoryStore()
     {
@@ -77,43 +88,46 @@ public sealed class HistoryStore
 
     public string Record(Snapshot s)
     {
-        if ((s.Time - lastSave).TotalSeconds >= 60)
+        lock (sync)
         {
-            var p = new MetricPoint(
-                s.Time, s.Cpu, s.MemoryPercent, s.DiskRead, s.DiskWrite, s.Download, s.Upload,
-                s.Gpu is { Available: true } ? s.Gpu.Utilization : null,
-                s.Gpu is { Available: true } ? s.Gpu.TemperatureC : null);
-            Append("metrics.jsonl", p);
-            metricFileLines++;
-            Points.Add(p);
-            Points.RemoveAll(x => x.Time < s.Time.AddHours(-24));
-            if (metricFileLines > MaxMetricLinesBeforeCompact)
-                Compact("metrics.jsonl", Points, ref metricFileLines);
-            lastSave = s.Time;
-        }
-
-        var warnings = new List<string>();
-        if (s.Cpu >= Thresholds.Cpu) warnings.Add($"CPU ≥ {Thresholds.Cpu}%");
-        if (s.MemoryPercent >= Thresholds.Memory) warnings.Add($"内存 ≥ {Thresholds.Memory}%");
-        if (s.DiskTotal > 0 && s.DiskFree / (double)s.DiskTotal * 100 < Thresholds.DiskFree)
-            warnings.Add($"系统盘可用空间 < {Thresholds.DiskFree}%");
-
-        foreach (string warning in warnings)
-        {
-            if (active.Add(warning))
+            if ((s.Time - lastSave).TotalSeconds >= 60)
             {
-                var ev = new HealthEvent(s.Time, warning);
-                Append("events.jsonl", ev);
-                eventFileLines++;
-                Events.Add(ev);
-                if (Events.Count > MaxEventRetainCount)
-                    Events.RemoveRange(0, Events.Count - MaxEventRetainCount);
-                if (eventFileLines > MaxEventLinesBeforeCompact)
-                    Compact("events.jsonl", Events, ref eventFileLines);
+                var p = new MetricPoint(
+                    s.Time, s.Cpu, s.MemoryPercent, s.DiskRead, s.DiskWrite, s.Download, s.Upload,
+                    s.Gpu is { Available: true } ? s.Gpu.Utilization : null,
+                    s.Gpu is { Available: true } ? s.Gpu.TemperatureC : null);
+                Append("metrics.jsonl", p);
+                metricFileLines++;
+                Points.Add(p);
+                Points.RemoveAll(x => x.Time < s.Time.AddHours(-24));
+                if (metricFileLines > MaxMetricLinesBeforeCompact)
+                    Compact("metrics.jsonl", Points, ref metricFileLines);
+                lastSave = s.Time;
             }
-        }
 
-        active.IntersectWith(warnings);
-        return string.Join("；", warnings);
+            var warnings = new List<string>();
+            if (s.Cpu >= Thresholds.Cpu) warnings.Add($"CPU ≥ {Thresholds.Cpu}%");
+            if (s.MemoryPercent >= Thresholds.Memory) warnings.Add($"内存 ≥ {Thresholds.Memory}%");
+            if (s.DiskTotal > 0 && s.DiskFree / (double)s.DiskTotal * 100 < Thresholds.DiskFree)
+                warnings.Add($"系统盘可用空间 < {Thresholds.DiskFree}%");
+
+            foreach (string warning in warnings)
+            {
+                if (active.Add(warning))
+                {
+                    var ev = new HealthEvent(s.Time, warning);
+                    Append("events.jsonl", ev);
+                    eventFileLines++;
+                    Events.Add(ev);
+                    if (Events.Count > MaxEventRetainCount)
+                        Events.RemoveRange(0, Events.Count - MaxEventRetainCount);
+                    if (eventFileLines > MaxEventLinesBeforeCompact)
+                        Compact("events.jsonl", Events, ref eventFileLines);
+                }
+            }
+
+            active.IntersectWith(warnings);
+            return string.Join("；", warnings);
+        }
     }
 }

@@ -12,9 +12,7 @@
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         Foreground="{StaticResource TextPrimaryBrush}"
-        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
-        MouseEnter="Window_MouseEnter"
-        MouseLeave="Window_MouseLeave">
+        FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI">
 
     <Grid Background="Transparent">
         <Border x:Name="TopPill" HorizontalAlignment="Center" VerticalAlignment="Center"

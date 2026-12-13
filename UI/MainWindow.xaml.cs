@@ -23,7 +23,7 @@ public partial class MainWindow : Window
 {
     public enum DockEdge { Top, Bottom, Left, Right }
     sealed record ProcessRow(string Name, int Pid, double Cpu, long Memory, string MemoryDisplay, double CpuBarWidth);
-    sealed record LayoutPrefs(double Width, double Height, bool Pinned, DockEdge Edge = DockEdge.Top, double AnchorRatio = 0.5, bool PositionLocked = false, bool HideFromCapture = false);
+    sealed record LayoutPrefs(double Width, double Height, bool Pinned, DockEdge Edge = DockEdge.Top, double AnchorRatio = 0.5, bool PositionLocked = false, bool HideFromCapture = false, bool GameAutoPause = true);
 
     [StructLayout(LayoutKind.Sequential)] struct WinPoint { public int X, Y; }
     [DllImport("user32.dll")] static extern bool GetCursorPos(out WinPoint pt);
@@ -43,6 +43,7 @@ public partial class MainWindow : Window
     WinForms.NotifyIcon? trayIcon;
     WinForms.ToolStripMenuItem? trayAutoStartItem;
     WinForms.ToolStripMenuItem? trayHideCaptureItem;
+    WinForms.ToolStripMenuItem? trayGamePauseItem;
     Stream? trayIconStream;
 
     Snapshot? latest;
@@ -56,6 +57,9 @@ public partial class MainWindow : Window
     bool isPinned;
     bool isPositionLocked;
     bool hideFromCapture;
+    bool gameAutoPause = true;
+    bool isSessionLocked;
+    GameModeState currentGameMode = GameModeState.Normal;
     bool isModalOpen;
     bool isResizing;
     bool collectorHasCapturedOnce;
@@ -125,6 +129,8 @@ public partial class MainWindow : Window
         Loaded += async (_, _) =>
         {
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
             pillWindow.Configure(dockEdge, anchorRatio, isPositionLocked);
             pillWindow.Show();
             DesktopWindowHelper.SendToDesktopBottom(pillWindow);
@@ -167,6 +173,8 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         sampleTimer.Stop();
         downloadCancellation?.Cancel();
         askCancellation?.Cancel();
@@ -184,15 +192,48 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() =>
         {
             pillWindow.ApplyOrientationAndSnap();
+            DesktopWindowHelper.SendToDesktopBottom(pillWindow);
             if (isExpanded)
             {
                 expandedWidth = ClampWidth(expandedWidth);
                 expandedHeight = ClampHeight(expandedHeight);
                 ApplyExpandedBounds();
+                DesktopWindowHelper.SendToDesktopBottom(this);
                 DrawChart();
                 DrawHistory();
             }
         });
+    }
+
+    void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+        {
+            collector.ResetDeltas();
+            Dispatcher.BeginInvoke(() =>
+            {
+                pillWindow.ApplyOrientationAndSnap();
+                DesktopWindowHelper.SendToDesktopBottom(pillWindow);
+            });
+        }
+    }
+
+    void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock)
+        {
+            isSessionLocked = true;
+        }
+        else if (e.Reason == SessionSwitchReason.SessionUnlock)
+        {
+            isSessionLocked = false;
+            collector.ResetDeltas();
+            Dispatcher.BeginInvoke(() =>
+            {
+                DesktopWindowHelper.SendToDesktopBottom(pillWindow);
+                _ = RefreshAsync();
+            });
+        }
     }
 
     void WirePillWindow()
@@ -235,6 +276,7 @@ public partial class MainWindow : Window
             anchorRatio = Math.Clamp(prefs.AnchorRatio, 0.0, 1.0);
             isPositionLocked = prefs.PositionLocked;
             hideFromCapture = prefs.HideFromCapture;
+            gameAutoPause = prefs.GameAutoPause;
         }
         catch (Exception) { }
     }
@@ -243,7 +285,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            File.WriteAllText(LayoutPrefsPath, JsonSerializer.Serialize(new LayoutPrefs(expandedWidth, expandedHeight, isPinned, dockEdge, anchorRatio, isPositionLocked, hideFromCapture)));
+            File.WriteAllText(LayoutPrefsPath, JsonSerializer.Serialize(new LayoutPrefs(expandedWidth, expandedHeight, isPinned, dockEdge, anchorRatio, isPositionLocked, hideFromCapture, gameAutoPause)));
         }
         catch (Exception) { }
     }
@@ -256,7 +298,18 @@ public partial class MainWindow : Window
         HideFromCaptureToggle.IsChecked = hideFromCapture;
         if (trayAutoStartItem != null) trayAutoStartItem.Checked = autoStart;
         if (trayHideCaptureItem != null) trayHideCaptureItem.Checked = hideFromCapture;
+        if (trayGamePauseItem != null) trayGamePauseItem.Checked = gameAutoPause;
         prefsUiReady = true;
+    }
+
+    void SetGameAutoPause(bool enabled)
+    {
+        gameAutoPause = enabled;
+        if (!enabled && currentGameMode != GameModeState.Normal)
+            ApplyGameModeTransition(GameModeState.Normal);
+        SaveLayoutPrefs();
+        SyncSystemTogglesUi();
+        Status.Text = enabled ? "已开启游戏自动免打扰（防卡顿）" : "已关闭游戏自动免打扰";
     }
 
     void SetAutoStart(bool enabled)
@@ -480,9 +533,6 @@ public partial class MainWindow : Window
         BoardSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, endY, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
     }
 
-    void Window_MouseEnter(object sender, MouseEventArgs e) { }
-    void Window_MouseLeave(object sender, MouseEventArgs e) { }
-
     void Window_Deactivated(object sender, EventArgs e)
     {
         if (CanAutoCollapse()) CollapseBoard();
@@ -645,6 +695,10 @@ public partial class MainWindow : Window
             trayHideCaptureItem.Click += (_, _) => Dispatcher.BeginInvoke(() => SetHideFromCapture(!hideFromCapture));
             menu.Items.Add(trayHideCaptureItem);
 
+            trayGamePauseItem = new WinForms.ToolStripMenuItem("游戏自动免打扰（防卡顿）") { CheckOnClick = false, Checked = gameAutoPause };
+            trayGamePauseItem.Click += (_, _) => Dispatcher.BeginInvoke(() => SetGameAutoPause(!gameAutoPause));
+            menu.Items.Add(trayGamePauseItem);
+
             var edgeMenu = new WinForms.ToolStripMenuItem("停靠位置");
             edgeMenu.DropDownItems.Add("顶部（居中）", null, (_, _) => Dispatcher.BeginInvoke(() => SetDockEdge(DockEdge.Top)));
             edgeMenu.DropDownItems.Add("底部（居中）", null, (_, _) => Dispatcher.BeginInvoke(() => SetDockEdge(DockEdge.Bottom)));
@@ -703,6 +757,8 @@ public partial class MainWindow : Window
     {
         SwitchPage(NavProcessesBtn, PageProcesses);
         UpdateProcesses();
+        if (currentGameMode == GameModeState.Normal)
+            _ = RefreshAsync();
     }
 
     void NavHistory_Click(object sender, RoutedEventArgs e)
@@ -767,11 +823,17 @@ public partial class MainWindow : Window
         return $"{bytes} B";
     }
 
-    static void SetBarPercent(Border bar, double percent)
+    static void SetBarPercent(Border bar, double percent, bool animate = true)
     {
         if (bar.Parent is FrameworkElement host && host.ActualWidth > 0)
         {
             double target = Math.Clamp(percent / 100.0, 0, 1) * host.ActualWidth;
+            if (!animate)
+            {
+                bar.BeginAnimation(WidthProperty, null);
+                bar.Width = target;
+                return;
+            }
             double current = double.IsNaN(bar.Width) ? 0 : bar.Width;
             bar.BeginAnimation(WidthProperty, new DoubleAnimation(current, target, TimeSpan.FromMilliseconds(260))
             {
@@ -780,8 +842,9 @@ public partial class MainWindow : Window
         }
     }
 
-    static void TrimIdleMemory()
+    void TrimIdleMemory()
     {
+        if (currentGameMode != GameModeState.Normal) return;
         try
         {
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
@@ -791,40 +854,104 @@ public partial class MainWindow : Window
         catch (Exception) { }
     }
 
+    void ApplyGameModeTransition(GameModeState nextMode)
+    {
+        GameModeState prev = currentGameMode;
+        currentGameMode = nextMode;
+
+        sampleTimer.Interval = nextMode switch
+        {
+            GameModeState.GameOccluded => TimeSpan.FromSeconds(3),
+            GameModeState.GameVisible => TimeSpan.FromSeconds(2),
+            _ => TimeSpan.FromSeconds(1)
+        };
+
+        ProcessPerformanceHelper.ApplyBackgroundEfficiency(gameMode: nextMode != GameModeState.Normal);
+
+        if (trayIcon != null)
+        {
+            trayIcon.Text = nextMode switch
+            {
+                GameModeState.GameOccluded => "AeroMonitor · 游戏免打扰（已暂停采样）",
+                GameModeState.GameVisible => "AeroMonitor · 游戏低开销模式",
+                _ => "AeroMonitor · 液态玻璃看板"
+            };
+        }
+
+        // Release idle AI model VRAM when entering a game so the game gets 100% VRAM
+        if (nextMode != GameModeState.Normal && prev == GameModeState.Normal && warmedUp && !ai.IsGenerating && !busy)
+        {
+            warmedUp = false;
+            ai.UnloadModelFireAndForget();
+        }
+
+        // Reset collector delta baselines when returning from a full occluded pause
+        if (nextMode == GameModeState.Normal && prev == GameModeState.GameOccluded)
+        {
+            collector.ResetDeltas();
+        }
+    }
+
     async Task RefreshAsync()
     {
-        if (isCapturing) return;
+        if (isCapturing || isSessionLocked) return;
         isCapturing = true;
         try
         {
-            // Ultra-light idle mode: skip full process enumeration while collapsed
-            bool needProcesses = isExpanded || !collectorHasCapturedOnce;
-            Snapshot snap = await Task.Run(() => collector.Capture(needProcesses));
+            GameModeState nextMode = gameAutoPause
+                ? GameModeDetector.Detect(pillWindow.NativeHandle)
+                : GameModeState.Normal;
+            if (nextMode != currentGameMode)
+                ApplyGameModeTransition(nextMode);
+
+            // Fullscreen / borderless game completely covers AeroMonitor's monitor:
+            // pause all NVML, PDH, NIC, process, disk I/O, and WPF repaints for zero stutter.
+            if (currentGameMode == GameModeState.GameOccluded)
+                return;
+
+            bool gameSafe = currentGameMode == GameModeState.GameVisible;
+            bool needDetailed = isExpanded && !gameSafe;
+            bool needProcesses = !gameSafe && (
+                (isExpanded && (PageProcesses.Visibility == Visibility.Visible || PageAi.Visibility == Visibility.Visible))
+                || !collectorHasCapturedOnce);
+
+            var (snap, warningText, recordError) = await Task.Run(() =>
+            {
+                Snapshot captured = collector.Capture(
+                    includeProcesses: needProcesses,
+                    includeDetailed: needDetailed,
+                    includeGpu: true,
+                    gameSafe: gameSafe);
+                string warn = string.Empty;
+                string? err = null;
+                if (store != null && !gameSafe)
+                {
+                    try { warn = store.Record(captured); }
+                    catch (Exception ex) { err = ex.Message; }
+                }
+                return (captured, warn, err);
+            });
+
             collectorHasCapturedOnce = true;
             latest = snap;
             history.Add(snap);
             if (history.Count > 120) history.RemoveAt(0);
 
+            if (recordError != null)
+                Status.Text = "历史记录保存失败：" + recordError;
+
             GpuSample gpu = snap.Gpu ?? GpuSample.Unavailable;
             double downMb = snap.Download / 1048576.0;
-
-            string warningText = string.Empty;
-            if (store != null)
-            {
-                try { warningText = store.Record(snap); }
-                catch (Exception ex) { Status.Text = "历史记录保存失败：" + ex.Message; }
-            }
-
             bool hasWarning = !string.IsNullOrWhiteSpace(warningText);
             pillWindow.UpdateTelemetry(snap.Cpu, snap.MemoryPercent, gpu.Available, gpu.Utilization, downMb, hasWarning);
 
             // Skip heavy chart/table/DOM updates while collapsed for near-zero idle footprint
             if (!isExpanded) return;
 
-            ApplyFullTelemetryToUi(snap, warningText);
+            ApplyFullTelemetryToUi(snap, warningText, animateBars: !gameSafe);
 
             tickCounter++;
-            if (AiEnabled.IsChecked == true && ready && tickCounter % 3 == 0)
+            if (!gameSafe && AiEnabled.IsChecked == true && ready && tickCounter % 3 == 0)
                 runningModels = await ai.GetRunningModelsAsync();
             else if (AiEnabled.IsChecked != true)
                 runningModels.Clear();
@@ -835,7 +962,7 @@ public partial class MainWindow : Window
         finally { isCapturing = false; }
     }
 
-    void ApplyFullTelemetryToUi(Snapshot snap, string? warningText = null)
+    void ApplyFullTelemetryToUi(Snapshot snap, string? warningText = null, bool animateBars = true)
     {
         double memUsedGb = snap.MemoryUsed / 1073741824.0;
         double memTotalGb = snap.MemoryTotal / 1073741824.0;
@@ -865,7 +992,7 @@ public partial class MainWindow : Window
             GpuValueText.Text = $"{gpu.Utilization:F0}%";
             GpuTempBadge.Text = $"{gpu.TemperatureC:F0}°C · {gpu.PowerWatts:F0}W";
             GpuSubText.Text = $"显存 {vramUsedGb:F1}/{vramTotalGb:F1} GB";
-            SetBarPercent(GpuCardBar, gpu.Utilization);
+            SetBarPercent(GpuCardBar, gpu.Utilization, animateBars);
             LegendGpuPill.Visibility = Visibility.Visible;
             LegendGpuText.Text = $"GPU {gpu.Utilization:F0}%";
         }
@@ -874,16 +1001,16 @@ public partial class MainWindow : Window
             GpuValueText.Text = "--";
             GpuTempBadge.Text = "不可用";
             GpuSubText.Text = "未检测到 NVIDIA GPU";
-            SetBarPercent(GpuCardBar, 0);
+            SetBarPercent(GpuCardBar, 0, animateBars);
             LegendGpuPill.Visibility = Visibility.Collapsed;
         }
 
         LegendCpuText.Text = $"CPU {snap.Cpu:F1}%";
         LegendMemText.Text = $"内存 {snap.MemoryPercent:F1}%";
 
-        SetBarPercent(CpuCardBar, snap.Cpu);
-        SetBarPercent(MemCardBar, snap.MemoryPercent);
-        SetBarPercent(DiskCardBar, diskUsedPct);
+        SetBarPercent(CpuCardBar, snap.Cpu, animateBars);
+        SetBarPercent(MemCardBar, snap.MemoryPercent, animateBars);
+        SetBarPercent(DiskCardBar, diskUsedPct, animateBars);
 
         // Dynamic semantic bar coloring on high pressure (ui-ux-pro-max)
         double cpuWarn = store?.Thresholds.Cpu ?? 90;
@@ -914,11 +1041,12 @@ public partial class MainWindow : Window
 
         if (store != null)
         {
-            int eventCount = store.Events.Count;
+            var events = store.GetEventsSnapshot();
+            int eventCount = events.Count;
             NavEventBadge.Visibility = eventCount > 0 ? Visibility.Visible : Visibility.Collapsed;
             NavEventCount.Text = eventCount > 99 ? "99+" : eventCount.ToString();
             EventsText.Text = eventCount > 0
-                ? string.Join("\n", store.Events.TakeLast(10).Reverse().Select(x => $"{x.Time:g}   {x.Message}"))
+                ? string.Join("\n", events.TakeLast(10).Reverse().Select(x => $"{x.Time:g}   {x.Message}"))
                 : "暂无异常提醒";
             if (PageHistory.Visibility == Visibility.Visible) DrawHistory();
         }
@@ -1097,14 +1225,15 @@ public partial class MainWindow : Window
         double h = HistoryChart.ActualHeight;
         HistoryChart.Children.Clear();
         DrawGridAndAxis(HistoryChart, w, h);
-        if (store.Points.Count < 2) return;
+        var points = store.GetPointsSnapshot();
+        if (points.Count < 2) return;
 
         DateTime cutoff = DateTime.Now.AddHours(-24);
-        var memPts = new List<Point>(store.Points.Count);
-        var cpuPts = new List<Point>(store.Points.Count);
-        var gpuPts = new List<Point>(store.Points.Count);
-        bool hasGpu = store.Points.Any(p => p.Gpu.HasValue);
-        foreach (var p in store.Points)
+        var memPts = new List<Point>(points.Count);
+        var cpuPts = new List<Point>(points.Count);
+        var gpuPts = new List<Point>(points.Count);
+        bool hasGpu = points.Any(p => p.Gpu.HasValue);
+        foreach (var p in points)
         {
             double x = Math.Clamp((p.Time - cutoff).TotalHours / 24.0 * w, 0, w);
             memPts.Add(new Point(x, h * (1.0 - Math.Clamp(p.Memory, 0, 100) / 100.0)));
@@ -1196,7 +1325,7 @@ public partial class MainWindow : Window
             askCancellation?.Cancel();
             if (warmedUp && !ai.UsingIsolatedRuntime) ai.UnloadModelFireAndForget();
             warmedUp = false;
-            isolatedOllama.Stop();
+            _ = Task.Run(() => isolatedOllama.Stop());
             AiStatus.Text = "AI 助手已关闭";
         }
     }
@@ -1398,8 +1527,9 @@ public partial class MainWindow : Window
             .OrderByDescending(p => p.Cpu)
             .Take(6)
             .Select(p => $"{p.Name}(CPU {p.Cpu:F1}%, 内存 {FormatBytes(p.Memory)})"));
-        string eventsPart = store?.Events.Count > 0
-            ? string.Join("; ", store.Events.TakeLast(5).Select(e => $"{e.Time:HH:mm} {e.Message}"))
+        var recentEvents = store?.GetEventsSnapshot();
+        string eventsPart = recentEvents is { Count: > 0 }
+            ? string.Join("; ", recentEvents.TakeLast(5).Select(e => $"{e.Time:HH:mm} {e.Message}"))
             : "无";
         string ollamaPart = s.OllamaProcessCount > 0
             ? $"Ollama进程内存{FormatBytes(s.OllamaMemory)} CPU{s.OllamaCpu:F1}%"
@@ -1420,7 +1550,17 @@ public partial class MainWindow : Window
         Answer.Text = "正在连接模型…";
         try
         {
-            string compact = BuildCompactSnapshot(latest);
+            Snapshot snapForAi = latest;
+            if (currentGameMode == GameModeState.Normal)
+            {
+                try
+                {
+                    snapForAi = await Task.Run(() => collector.Capture(includeProcesses: true, includeDetailed: true, includeGpu: true, gameSafe: false));
+                    latest = snapForAi;
+                }
+                catch (Exception) { }
+            }
+            string compact = BuildCompactSnapshot(snapForAi);
             Answer.Text = await ai.AskStreamAsync(
                 compact,
                 question,

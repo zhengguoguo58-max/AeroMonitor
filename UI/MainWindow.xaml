@@ -14,8 +14,6 @@
         SnapsToDevicePixels="True"
         Foreground="{StaticResource TextPrimaryBrush}"
         FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI"
-        MouseEnter="Window_MouseEnter"
-        MouseLeave="Window_MouseLeave"
         Deactivated="Window_Deactivated"
         PreviewKeyDown="Window_PreviewKeyDown">
 

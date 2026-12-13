@@ -48,9 +48,14 @@ public sealed class MonitorCollector : IDisposable
     readonly Dictionary<int, (long ticks, DateTime started, ulong read, ulong write)> previous = new();
     readonly NvmlMonitor nvml = new();
     long oldIdle, oldKernel, oldUser, oldDown, oldUp;
-    DateTime last, lastProcesses;
+    DateTime last, lastProcesses, lastNicRefresh, lastDiskSpaceRefresh;
     List<ProcessSample> cachedProcesses = new();
-    double cachedRead, cachedWrite;
+    NetworkInterface[] cachedNics = Array.Empty<NetworkInterface>();
+    string cachedNicSignature = string.Empty;
+    volatile bool nicCacheDirty = true;
+    double cachedRead, cachedWrite, cachedPhysRead, cachedPhysWrite;
+    long cachedDiskFree, cachedDiskTotal;
+    GpuSample cachedGpu = GpuSample.Unavailable;
     int cachedOllamaCount;
     double cachedOllamaCpu;
     long cachedOllamaMem;
@@ -64,6 +69,20 @@ public sealed class MonitorCollector : IDisposable
     public MonitorCollector()
     {
         TryInitPdh();
+        try { NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged; } catch { }
+    }
+
+    void OnNetworkAddressChanged(object? sender, EventArgs e) => nicCacheDirty = true;
+
+    public void ResetDeltas()
+    {
+        lock (sync)
+        {
+            last = default;
+            oldDown = 0;
+            oldUp = 0;
+            pdhPrimed = false;
+        }
     }
 
     void TryInitPdh()
@@ -85,7 +104,6 @@ public sealed class MonitorCollector : IDisposable
         {
             if (pdhQuery != IntPtr.Zero) { try { PdhCloseQuery(pdhQuery); } catch { } pdhQuery = IntPtr.Zero; }
             pdhReady = false;
-            nvml.Dispose();
         }
     }
 
@@ -104,7 +122,7 @@ public sealed class MonitorCollector : IDisposable
         return true;
     }
 
-    public Snapshot Capture(bool includeProcesses = true)
+    public Snapshot Capture(bool includeProcesses = true, bool includeDetailed = true, bool includeGpu = true, bool gameSafe = false)
     {
         lock (sync)
         {
@@ -120,36 +138,71 @@ public sealed class MonitorCollector : IDisposable
             if (!GlobalMemoryStatusEx(ref memory))
                 throw new InvalidOperationException("无法读取内存状态");
 
+            // Cache active NIC list (refresh every 30s or on NetworkAddressChanged) to avoid
+            // 1Hz full adapter enumeration & kernel network stack contention during online games.
+            bool nicSetChanged = false;
+            if (nicCacheDirty || lastNicRefresh == default || (now - lastNicRefresh).TotalSeconds >= 30.0)
+            {
+                try
+                {
+                    var activeNics = NetworkInterface.GetAllNetworkInterfaces()
+                        .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                        .ToArray();
+                    string sig = string.Join("|", activeNics.Select(n => n.Id).OrderBy(id => id, StringComparer.Ordinal));
+                    if (sig != cachedNicSignature)
+                    {
+                        cachedNicSignature = sig;
+                        nicSetChanged = true;
+                    }
+                    cachedNics = activeNics;
+                    lastNicRefresh = now;
+                    nicCacheDirty = false;
+                }
+                catch (NetworkInformationException) { }
+            }
+
             long down = 0, up = 0;
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback))
-                try { var s = nic.GetIPv4Statistics(); down += s.BytesReceived; up += s.BytesSent; } catch (NetworkInformationException) { }
-            double download = seconds > 0 ? Math.Max(0, down - oldDown) / seconds : 0;
-            double upload = seconds > 0 ? Math.Max(0, up - oldUp) / seconds : 0;
+            foreach (var nic in cachedNics)
+                try { var s = nic.GetIPStatistics(); down += s.BytesReceived; up += s.BytesSent; } catch (NetworkInformationException) { nicCacheDirty = true; }
+            // Re-baseline cleanly if NIC set changed (e.g. VPN / game booster connect or disconnect)
+            // to prevent bogus multi-GB/s spikes.
+            double download = (seconds > 0 && !nicSetChanged && down >= oldDown) ? (down - oldDown) / seconds : 0;
+            double upload = (seconds > 0 && !nicSetChanged && up >= oldUp) ? (up - oldUp) / seconds : 0;
             oldDown = down; oldUp = up;
 
-            if (includeProcesses && (lastProcesses == default || (now - lastProcesses).TotalSeconds >= 2.5))
+            // Never enumerate processes / open handles in game-safe mode (avoids anti-cheat OpenProcess stutters).
+            if (includeProcesses && !gameSafe && (lastProcesses == default || (now - lastProcesses).TotalSeconds >= 2.5))
             {
                 double processSeconds = lastProcesses == default ? 0 : (now - lastProcesses).TotalSeconds;
+                // If process baseline is stale (>15s, e.g. user was collapsed/on another tab),
+                // take a fresh baseline now and allow a quick 1s follow-up sample.
+                bool staleBaseline = processSeconds > 15.0;
+                if (staleBaseline) processSeconds = 0;
                 var samples = new List<ProcessSample>();
                 var current = new Dictionary<int, (long, DateTime, ulong, ulong)>();
                 double read = 0, write = 0;
+                bool needProcessIo = !pdhReady;
                 foreach (var p in Process.GetProcesses())
                 {
                     using (p) try
                     {
                         int id = p.Id;
+                        if (id <= 4) continue;
                         string name = p.ProcessName;
                         long ticks = p.TotalProcessorTime.Ticks;
                         DateTime started = p.StartTime.ToUniversalTime();
                         long working = p.WorkingSet64;
                         ulong r = 0, w = 0;
-                        if (GetProcessIoCounters(p.Handle, out var io)) { r = io.ReadBytes; w = io.WriteBytes; }
+                        if (needProcessIo && GetProcessIoCounters(p.Handle, out var io)) { r = io.ReadBytes; w = io.WriteBytes; }
                         double pc = 0;
                         if (processSeconds > 0 && previous.TryGetValue(id, out var old) && old.started == started)
                         {
                             pc = Math.Clamp((ticks - old.ticks) / (processSeconds * TimeSpan.TicksPerSecond * Environment.ProcessorCount) * 100, 0, 100);
-                            if (r >= old.read) read += (r - old.read) / processSeconds;
-                            if (w >= old.write) write += (w - old.write) / processSeconds;
+                            if (needProcessIo)
+                            {
+                                if (r >= old.read) read += (r - old.read) / processSeconds;
+                                if (w >= old.write) write += (w - old.write) / processSeconds;
+                            }
                         }
                         current[id] = (ticks, started, r, w);
                         samples.Add(new(name, id, pc, working));
@@ -173,23 +226,36 @@ public sealed class MonitorCollector : IDisposable
                         cachedOllamaMem += item.Memory;
                     }
                 }
-                lastProcesses = now;
+                // If we just reset a stale baseline, backdate lastProcesses by 1.5s so the very next 1s tick gives live CPU%
+                lastProcesses = staleBaseline ? now.AddSeconds(-1.5) : now;
             }
 
-            bool physicalDisk = TrySamplePhysicalDisk(out double physRead, out double physWrite);
-            double diskRead = physicalDisk ? physRead : cachedRead;
-            double diskWrite = physicalDisk ? physWrite : cachedWrite;
-
-            long free = 0, capacity = 0;
-            try
+            bool physicalDisk = false;
+            if (includeDetailed && !gameSafe)
             {
-                var disk = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)!);
-                free = disk.AvailableFreeSpace;
-                capacity = disk.TotalSize;
+                physicalDisk = TrySamplePhysicalDisk(out double physRead, out double physWrite);
+                if (physicalDisk) { cachedPhysRead = physRead; cachedPhysWrite = physWrite; }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            double diskRead = physicalDisk ? cachedPhysRead : (pdhReady ? cachedPhysRead : cachedRead);
+            double diskWrite = physicalDisk ? cachedPhysWrite : (pdhReady ? cachedPhysWrite : cachedWrite);
 
-            GpuSample gpu = nvml.Capture();
+            // Cache disk free space (refresh every 15s instead of 1Hz)
+            if (!gameSafe && (lastDiskSpaceRefresh == default || (now - lastDiskSpaceRefresh).TotalSeconds >= 15.0))
+            {
+                try
+                {
+                    var disk = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)!);
+                    cachedDiskFree = disk.AvailableFreeSpace;
+                    cachedDiskTotal = disk.TotalSize;
+                    lastDiskSpaceRefresh = now;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            long free = cachedDiskFree, capacity = cachedDiskTotal;
+
+            if (includeGpu)
+                cachedGpu = nvml.Capture(detailed: includeDetailed, gameSafe: gameSafe);
+            GpuSample gpu = cachedGpu;
 
             last = now;
             return new(
@@ -215,6 +281,7 @@ public sealed class MonitorCollector : IDisposable
 
     public void Dispose()
     {
+        try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
         lock (sync)
         {
             if (pdhQuery != IntPtr.Zero)
