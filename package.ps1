@@ -1,19 +1,18 @@
 param(
     [switch]$FrameworkDependent,
+    [switch]$ReadyToRun,
     [ValidateSet('Slim', 'Full', 'None')]
     [string]$RuntimeProfile = 'Slim'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$env:DOTNET_CLI_HOME = "$root\.dotnet"
 $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
-$env:NUGET_PACKAGES = "$root\.nuget\packages"
-$env:TEMP = "$root\.temp"
-$env:TMP = $env:TEMP
-New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+if (-not $env:NUGET_PACKAGES -and (Test-Path -LiteralPath "$root\.nuget\packages")) {
+    $env:NUGET_PACKAGES = "$root\.nuget\packages"
+}
 
 $dist = Join-Path $root 'dist\AeroMonitor'
 if (Test-Path -LiteralPath $dist) {
@@ -35,7 +34,8 @@ if ($FrameworkDependent) {
     dotnet publish "$root\AeroMonitor.csproj" @commonProps -r win-x64 --self-contained false -o $dist
 } else {
     Write-Host 'Publishing compressed self-contained single-file win-x64 build (zero .NET prerequisite)...'
-    dotnet publish "$root\AeroMonitor.csproj" @commonProps -r win-x64 --self-contained true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishReadyToRun=false -o $dist
+    $r2rFlag = if ($ReadyToRun) { 'true' } else { 'false' }
+    dotnet publish "$root\AeroMonitor.csproj" @commonProps -r win-x64 --self-contained true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishReadyToRun=$r2rFlag -o $dist
 }
 if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
 

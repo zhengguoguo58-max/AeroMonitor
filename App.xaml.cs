@@ -23,6 +23,11 @@ public partial class App : Application
             Storage.Diagnostics.Log("ui-unhandled", args.Exception);
             args.Handled = true;
         };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                Storage.Diagnostics.Log("domain-unhandled", ex);
+        };
         TaskScheduler.UnobservedTaskException += (_, args) =>
         {
             Storage.Diagnostics.Log("task-unobserved", args.Exception);
@@ -32,18 +37,46 @@ public partial class App : Application
         {
             try { MainWindow?.Close(); } catch { }
         };
-        instanceLock = new Mutex(true, LockName, out bool first);
+        bool first;
+        try
+        {
+            instanceLock = new Mutex(true, LockName, out first);
+        }
+        catch (AbandonedMutexException)
+        {
+            first = true;
+        }
+        catch (Exception ex)
+        {
+            Storage.Diagnostics.Log("mutex-init", ex);
+            first = true;
+        }
         if (!first)
         {
             try { using var signal = EventWaitHandle.OpenExisting(EventName); signal.Set(); }
             catch (WaitHandleCannotBeOpenedException) { ActivateExisting(); }
-            instanceLock.Dispose(); instanceLock = null;
+            catch { }
+            try { instanceLock?.Dispose(); } catch { }
+            instanceLock = null;
             Shutdown(); return;
         }
         // Older builds do not own the mutex. Do not create another monitor beside one.
-        if (FindExisting()) { instanceLock.ReleaseMutex(); instanceLock.Dispose(); instanceLock = null; Shutdown(); return; }
-        activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, EventName);
-        activationWait = ThreadPool.RegisterWaitForSingleObject(activationEvent, (_, _) => Dispatcher.BeginInvoke(new Action(ActivateWindow)), null, Timeout.Infinite, false);
+        if (FindExisting())
+        {
+            try { instanceLock?.ReleaseMutex(); } catch { }
+            try { instanceLock?.Dispose(); } catch { }
+            instanceLock = null;
+            Shutdown(); return;
+        }
+        try
+        {
+            activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, EventName);
+            activationWait = ThreadPool.RegisterWaitForSingleObject(activationEvent, (_, _) => Dispatcher.BeginInvoke(new Action(ActivateWindow)), null, Timeout.Infinite, false);
+        }
+        catch (Exception ex)
+        {
+            Storage.Diagnostics.Log("activation-event", ex);
+        }
         MainWindow = new MainWindow();
         Collection.ProcessPerformanceHelper.ApplyBackgroundEfficiency(gameMode: false);
         MainWindow.Show();
